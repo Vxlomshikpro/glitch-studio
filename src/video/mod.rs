@@ -35,13 +35,26 @@ pub(crate) fn unique_temp_path(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("glitch-{tag}-{pid}-{nanos}-{n}.log"))
 }
 
-/// Обработка одного видеофайла в CLI-режиме. Сигнатура зафиксирована: её зовёт `src/cli.rs`.
+/// Обработка одного видеофайла в CLI-режиме с исходным размером.
 pub fn process_file(
     input: &Path,
     output: &Path,
     pipeline: &Pipeline,
     registry: &Registry,
     quality: u8,
+) -> Result<()> {
+    process_file_with_size(input, output, pipeline, registry, quality, 0, 0)
+}
+
+/// То же, но с масштабированием: `width` и `height` должны быть заданы вместе.
+pub fn process_file_with_size(
+    input: &Path,
+    output: &Path,
+    pipeline: &Pipeline,
+    registry: &Registry,
+    quality: u8,
+    width: u32,
+    height: u32,
 ) -> Result<()> {
     let info = probe::probe(input)?;
     if info.kind != MediaKind::Video {
@@ -51,8 +64,8 @@ pub fn process_file(
     let opts = ExportOptions {
         fps: 0,
         quality,
-        width: 0,
-        height: 0,
+        width,
+        height,
         keep_audio: true,
         gif: media::ext_of(output).map(|e| e == "gif").unwrap_or(false),
         datamosh: false,

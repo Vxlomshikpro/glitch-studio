@@ -39,6 +39,10 @@ fn selected_id() -> egui::Id {
 
 /// Отрисовка панели.
 pub fn show(ui: &mut egui::Ui, st: &mut AppState) {
+    // Ни один дочерний виджет не имеет права распирать панель шире её самой.
+    // Без жёсткого max_rect сетка/выпадающий список могли «унести» границу
+    // панели к центру окна, и она оставалась такой и на следующем кадре.
+    ui.set_max_width(ui.available_width());
     let p = st.palette.clone();
     header(ui, st, &p);
     ui.add_space(6.0);
@@ -59,9 +63,26 @@ fn header(ui: &mut egui::Ui, st: &mut AppState, p: &Palette) {
                 .size(15.0)
                 .color(p.on_surface),
         );
+        if ui
+            .small_button("Пакет")
+            .on_hover_text("Обработать все фото библиотеки текущим стеком")
+            .clicked()
+        {
+            st.pending.push(Action::BatchExport);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("Обновить").clicked() {
                 st.rescan();
+            }
+            // Сброс запомненной egui ширины — если панель «залипла» растянутой.
+            if ui
+                .small_button("⟲")
+                .on_hover_text("Сбросить ширину панели")
+                .clicked()
+            {
+                ui.ctx().data_mut(|d| {
+                    d.remove::<egui::containers::panel::PanelState>(egui::Id::new("library"));
+                });
             }
         });
     });
@@ -190,7 +211,11 @@ fn grid(ui: &mut egui::Ui, st: &mut AppState, p: &Palette) {
         .data(|d| d.get_temp::<Option<PathBuf>>(selected_id()))
         .flatten();
 
-    let avail = ui.available_width();
+    // Полоса прокрутки отнимает ширину уже внутри ScrollArea. Если считать
+    // ячейки по полной ширине панели, последний столбец вылезает за край,
+    // и egui распирает прямоугольник содержимого — панель кажется «растянутой».
+    let scroll_w = ui.spacing().scroll.bar_width;
+    let avail = (ui.available_width() - scroll_w).max(MIN_CELL_W);
     let cols = ((avail / MIN_CELL_W).floor() as usize).clamp(1, 3);
     let spacing = ui.spacing().item_spacing.x;
     let cell_w = ((avail - spacing * (cols as f32 - 1.0)) / cols as f32).max(48.0);
@@ -288,7 +313,10 @@ fn cell(
     let painter = ui.painter();
     if let Some(t) = tex.as_ref() {
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        painter.image(t.id(), img_rect, uv, egui::Color32::WHITE);
+        // Миниатюра не квадратная: вписываем по пропорциям, иначе фото
+        // «растягивается» в ячейке и результат выглядит кривым.
+        let fitted = fit_inside(img_rect, t.size_vec2());
+        painter.image(t.id(), fitted, uv, egui::Color32::WHITE);
     } else {
         painter.rect_filled(
             img_rect,
@@ -410,6 +438,21 @@ fn make_texture(ctx: &egui::Context, path: &Path, frame: &Frame) -> Option<egui:
     ))
 }
 
+/// Вписывает изображение `size` в ячейку `box_rect` без искажения пропорций.
+/// Лишнее место остаётся фоном — так прямоугольные фото не растягиваются в квадрат.
+fn fit_inside(box_rect: egui::Rect, size: egui::Vec2) -> egui::Rect {
+    if !size.is_finite()
+        || size.x <= 0.0
+        || size.y <= 0.0
+        || box_rect.width() <= 0.0
+        || box_rect.height() <= 0.0
+    {
+        return box_rect;
+    }
+    let scale = (box_rect.width() / size.x).min(box_rect.height() / size.y);
+    egui::Rect::from_center_size(box_rect.center(), egui::vec2(size.x * scale, size.y * scale))
+}
+
 fn truncate_name(s: &str, max: usize) -> String {
     let count = s.chars().count();
     if count <= max {
@@ -462,4 +505,30 @@ fn fmt_dur(secs: f64) -> String {
     }
     let total = secs.round() as i64;
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumb_keeps_aspect_ratio() {
+        let cell = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(120.0, 120.0));
+        let wide = fit_inside(cell, egui::vec2(400.0, 100.0));
+        assert_eq!(wide.width(), 120.0);
+        assert_eq!(wide.height(), 30.0);
+        assert_eq!(wide.center(), cell.center());
+
+        let tall = fit_inside(cell, egui::vec2(100.0, 400.0));
+        assert_eq!(tall.width(), 30.0);
+        assert_eq!(tall.height(), 120.0);
+        assert!(tall.intersects(cell));
+    }
+
+    #[test]
+    fn thumb_handles_degenerate_sizes() {
+        let cell = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(120.0, 120.0));
+        assert_eq!(fit_inside(cell, egui::Vec2::ZERO), cell);
+        assert_eq!(fit_inside(cell, egui::vec2(f32::NAN, 10.0)), cell);
+    }
 }

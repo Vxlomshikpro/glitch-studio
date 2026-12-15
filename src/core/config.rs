@@ -55,6 +55,10 @@ pub struct Settings {
     pub jpeg_quality: u8,
     pub default_fps: u32,
     pub video_quality: u8,
+    /// Размер экспорта видео; 0×0 = исходный. Уменьшение ускоряет экспорт:
+    /// масштаб делает ffmpeg до записи кадров в пайп.
+    pub export_width: u32,
+    pub export_height: u32,
     pub window_w: f32,
     pub window_h: f32,
 }
@@ -76,6 +80,8 @@ impl Default for Settings {
             jpeg_quality: 92,
             default_fps: 30,
             video_quality: 85,
+            export_width: 0,
+            export_height: 0,
             window_w: 1400.0,
             window_h: 880.0,
         }

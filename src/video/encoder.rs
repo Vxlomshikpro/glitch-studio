@@ -112,10 +112,21 @@ pub fn export_video(
     let crf = crf_from_quality(opts.quality);
     let keep_audio = opts.keep_audio && !opts.gif;
     let mut enc = Encoder::spawn(
-        input, output, out_w, out_h, fps, crf, keep_audio, false, opts.gif,
+        input,
+        output,
+        out_w,
+        out_h,
+        fps,
+        crf,
+        keep_audio,
+        false,
+        opts.gif,
+        x264_preset(opts.quality),
     )?;
 
-    let mut dec = match VideoDecoder::open(input, &info) {
+    // Масштаб сразу в декодере: ffmpeg отдаёт кадры нужного размера,
+    // поэтому ресайз каждого кадра на стороне Rust больше не нужен.
+    let mut dec = match VideoDecoder::open_scaled(input, &info, out_w, out_h) {
         Ok(d) => d,
         Err(e) => {
             enc.abort();
@@ -156,6 +167,8 @@ pub fn export_video(
             stage: ExportStage::Processing,
         });
 
+        // Декодер уже выдаёт нужный размер; проверка — защита от нестандартного
+        // ffmpeg, который проигнорировал scale.
         let work = if frame.width != out_w || frame.height != out_h {
             media::resize_nearest(&frame, out_w, out_h)
         } else {
@@ -173,9 +186,16 @@ pub fn export_video(
 
         if hist > 0 {
             ring.push(std::sync::Arc::new(work));
-            if ring.len() > hist {
-                ring.remove(0);
+            while ring.len() > hist {
+                // Самый старый кадр больше никому не нужен — его буфер
+                // возвращаем декодеру, чтобы не выделять его заново.
+                let old = ring.remove(0);
+                if let Ok(f) = std::sync::Arc::try_unwrap(old) {
+                    dec.recycle(f.into_data());
+                }
             }
+        } else {
+            dec.recycle(work.into_data());
         }
 
         on_progress(ExportProgress {
@@ -231,6 +251,7 @@ pub fn databend_mosh(input: &Path, output: &Path, iterations: u32, quality: u8) 
         true,
         true,
         false,
+        x264_preset(quality),
     )?;
 
     let mut dec = match VideoDecoder::open(input, &info) {
@@ -259,6 +280,8 @@ pub fn databend_mosh(input: &Path, output: &Path, iterations: u32, quality: u8) 
             enc.abort();
             return Err(e);
         }
+        let buf = frame.into_data();
+        dec.recycle(buf);
         idx += 1;
     }
 
@@ -289,6 +312,7 @@ impl Encoder {
         keep_audio: bool,
         audio_copy: bool,
         gif: bool,
+        preset: &'static str,
     ) -> Result<Self> {
         let frame_bytes = (w as usize)
             .checked_mul(h as usize)
@@ -325,7 +349,7 @@ impl Encoder {
             }
             cmd.args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf"])
                 .arg(crf.to_string())
-                .args(["-preset", "veryfast"]);
+                .args(["-preset", preset]);
             if keep_audio {
                 if audio_copy {
                     cmd.args(["-c:a", "copy"]);
@@ -460,6 +484,17 @@ fn crf_from_quality(quality: u8) -> u32 {
     (((100.0 - q) * 51.0 / 100.0).round() as u32).min(51)
 }
 
+/// Для низкого качества важна скорость кодирования, для высокого — размер файла.
+/// Замер показал: на full-size экспорте узкое место всё равно эффекты, но на
+/// быстрых машинах ultrafast снимает лишнюю нагрузку с x264.
+fn x264_preset(quality: u8) -> &'static str {
+    if quality < 90 {
+        "ultrafast"
+    } else {
+        "veryfast"
+    }
+}
+
 fn create_parent(output: &Path) -> Result<()> {
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -497,5 +532,19 @@ fn databend_shift_iters(frame: &mut Frame, frame_idx: u64, iterations: usize) {
         % len;
     if amount != 0 {
         frame.data.rotate_left(amount);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_and_crf_scale_with_quality() {
+        assert_eq!(x264_preset(0), "ultrafast");
+        assert_eq!(x264_preset(85), "ultrafast");
+        assert_eq!(x264_preset(95), "veryfast");
+        assert_eq!(crf_from_quality(100), 0);
+        assert_eq!(crf_from_quality(1), 50);
     }
 }

@@ -48,6 +48,12 @@ impl Frame {
         &self.data
     }
 
+    /// Отдаёт буфер наружу, чтобы вызывающий мог вернуть его в пул декодера.
+    /// Кадр при этом расходуется — повторно его использовать нельзя.
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.data

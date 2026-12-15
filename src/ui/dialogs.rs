@@ -339,11 +339,19 @@ fn export_window(ctx: &egui::Context, st: &mut AppState) {
                 .or_else(|| st.player.info.as_ref().map(|i| i.height))
                 .unwrap_or(1080);
 
-            let mut size_idx = 0usize;
+            let mut size_idx = match (st.settings.export_width, st.settings.export_height) {
+                (0, 0) => 0,
+                (1280, 720) => 1,
+                (1920, 1080) => 2,
+                (640, 360) => 3,
+                (512, 512) => 4,
+                _ => 0,
+            };
             let labels = [
                 format!("оригинал {src_w}×{src_h}"),
                 "1280×720".to_string(),
                 "1920×1080".to_string(),
+                "640×360 (быстро)".to_string(),
                 "512×512".to_string(),
             ];
             egui::ComboBox::from_id_salt("export-size")
@@ -373,6 +381,13 @@ fn export_window(ctx: &egui::Context, st: &mut AppState) {
                 if ui.button("Начать экспорт").clicked() {
                     st.settings.default_fps = fps;
                     st.settings.video_quality = quality;
+                    (st.settings.export_width, st.settings.export_height) = match size_idx {
+                        1 => (1280, 720),
+                        2 => (1920, 1080),
+                        3 => (640, 360),
+                        4 => (512, 512),
+                        _ => (0, 0),
+                    };
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("Видео", &["mp4", "webm", "gif"])
                         .set_directory(

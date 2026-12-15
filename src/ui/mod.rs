@@ -50,6 +50,8 @@ pub enum Action {
     ExportPreset,
     ImportPreset,
     OpenHotkeys,
+    /// Пакетная обработка всех фото в библиотеке текущим стеком.
+    BatchExport,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -83,6 +85,14 @@ pub struct ExportState {
     pub stage: &'static str,
     pub done: bool,
     pub failed: bool,
+}
+
+/// Пакетная обработка идёт в фоне: большая библиотека не должна замораживать UI.
+pub struct BatchState {
+    pub done: Arc<std::sync::atomic::AtomicBool>,
+    pub result: Arc<std::sync::Mutex<Option<std::result::Result<usize, String>>>>,
+    pub total: usize,
+    pub dir: PathBuf,
 }
 
 pub struct AppState {
@@ -128,6 +138,7 @@ pub struct AppState {
     pub stack_open: bool,
 
     pub export_state: Option<ExportState>,
+    pub batch_state: Option<BatchState>,
     pub export_to: Option<PathBuf>,
     pub preset_dialog: bool,
     pub preset_name: String,
@@ -203,6 +214,7 @@ impl AppState {
             hotkeys_open: false,
             stack_open: false,
             export_state: None,
+            batch_state: None,
             export_to: None,
             preset_dialog: false,
             preset_name: String::new(),
@@ -575,6 +587,98 @@ impl AppState {
         None
     }
 
+    /// Пакетная обработка фото из библиотеки. Каждое фото получает свой seed
+    /// (`pipeline.seed + номер`), поэтому результат отличается от «все как одно».
+    pub fn batch_export(&mut self) {
+        let paths: Vec<std::path::PathBuf> = self
+            .library
+            .visible()
+            .iter()
+            .map(|item| item.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.toast("в библиотеке нет файлов", ToastKind::Info);
+            return;
+        }
+        let base = self
+            .settings
+            .export_dir
+            .clone()
+            .unwrap_or_else(|| crate::core::config::data_dir().join("exports"));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dir = base.join(format!("batch-{stamp}"));
+        if self.batch_state.is_some() {
+            self.toast("пакет уже идёт", ToastKind::Info);
+            return;
+        }
+
+        let pipeline = self.pipeline.clone();
+        let registry = Arc::clone(&self.registry);
+        let quality = self.settings.jpeg_quality;
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result: Arc<std::sync::Mutex<Option<std::result::Result<usize, String>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let worker_done = Arc::clone(&done);
+        let worker_result = Arc::clone(&result);
+        let worker_dir = dir.clone();
+        let total = paths.len();
+        if std::thread::Builder::new()
+            .name("gs-batch".to_string())
+            .spawn(move || {
+                let outcome = crate::batch::export_images(
+                    &paths, &pipeline, &registry, &worker_dir, quality,
+                )
+                .map_err(|e| e.to_string());
+                if let Ok(mut slot) = worker_result.lock() {
+                    *slot = Some(outcome);
+                }
+                worker_done.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+            .is_err()
+        {
+            self.toast("не удалось запустить пакет", ToastKind::Error);
+            return;
+        }
+        self.batch_state = Some(BatchState {
+            done,
+            result,
+            total,
+            dir,
+        });
+        self.toast("пакет запущен", ToastKind::Info);
+    }
+
+    /// Забирает результат пакетной обработки, когда воркер закончил.
+    pub fn poll_batch(&mut self) {
+        let Some(b) = self.batch_state.as_ref() else {
+            return;
+        };
+        if !b.done.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let outcome = b
+            .result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let dir = b.dir.clone();
+        let total = b.total;
+        self.batch_state = None;
+        match outcome {
+            Some(Ok(0)) => self.toast("не удалось обработать ни одного фото", ToastKind::Error),
+            Some(Ok(n)) => self.toast_with(
+                format!("пакет: сохранено {n} из {total} в {}", dir.display()),
+                ToastKind::Ok,
+                ("Показать в папке", Action::ShowFolder(dir)),
+            ),
+            Some(Err(e)) => self.toast(format!("пакет не удался: {e}"), ToastKind::Error),
+            None => self.toast("пакет завершился без результата", ToastKind::Error),
+        }
+    }
+
     // ---- экспорт видео ------------------------------------------------------
 
     pub fn start_export(&mut self, output: PathBuf) {
@@ -596,8 +700,8 @@ impl AppState {
         let opts = crate::video::ExportOptions {
             fps: self.settings.default_fps,
             quality: self.settings.video_quality,
-            width: 0,
-            height: 0,
+            width: self.settings.export_width,
+            height: self.settings.export_height,
             keep_audio: true,
             gif: media::ext_of(&output).as_deref() == Some("gif"),
             datamosh: false,
@@ -784,6 +888,7 @@ impl eframe::App for GlitchApp {
         }
         st.poll_scan();
         st.poll_export();
+        st.poll_batch();
         st.thumbs.drain_ready();
         if st.player.tick() {
             // Движок сам перезапишет слот, если уже считает: очередь кадров
@@ -818,13 +923,13 @@ impl eframe::App for GlitchApp {
             .show(ui, |ui| topbar::show(ui, st));
 
         if st.left_panel {
-            // max_size обязателен: сетка миниатюр без него распирает панель
-            // на всю ширину окна.
+            // Жёсткий потолок: содержимое библиотеки не должно уносить границу
+            // панели к центру окна. Сброс запомненной ширины — кнопкой ⟲ в шапке.
             egui::Panel::left("library")
                 .resizable(true)
                 .default_size(250.0)
-                .min_size(180.0)
-                .max_size(420.0)
+                .min_size(200.0)
+                .max_size(360.0)
                 .show(ui, |ui| library_panel::show(ui, st));
         }
 
@@ -866,6 +971,7 @@ fn apply_action(st: &mut AppState, a: Action) {
         }
         Action::Save => st.quick_save(),
         Action::SaveAs => dialogs::open_save_as(st),
+        Action::BatchExport => st.batch_export(),
         Action::Randomize => st.randomize(),
         Action::NewSeed => st.new_seed(),
         Action::NextTheme => st.next_theme(),

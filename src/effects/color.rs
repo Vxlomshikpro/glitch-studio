@@ -494,6 +494,81 @@ impl Effect for ColorBleed {
     }
 }
 
+/// Подсвечивает границы яркости неоновым цветом. Дешёвый аналог edge-detect:
+/// одна копия кадра, без RNG и без аллокаций на пиксель.
+pub struct EdgeGlow;
+
+impl Effect for EdgeGlow {
+    fn id(&self) -> &'static str {
+        "edge_glow"
+    }
+
+    fn name(&self) -> &'static str {
+        "Edge Glow"
+    }
+
+    fn group(&self) -> EffectGroup {
+        EffectGroup::Color
+    }
+
+    fn params(&self) -> &'static [ParamSpec] {
+        static P: [ParamSpec; 2] = [
+            ParamSpec::new("strength", "Сила", 0.0, 100.0, 45.0, 1.0),
+            ParamSpec::new("threshold", "Порог", 0.0, 255.0, 24.0, 1.0),
+        ];
+        &P
+    }
+
+    fn hint(&self) -> &'static str {
+        "Неоновая обводка границ яркости; сила зависит от Chaos."
+    }
+
+    fn apply(&self, ctx: &mut EffectCtx<'_>) -> Result<(), GlitchError> {
+        let w = ctx.frame.width as usize;
+        let h = ctx.frame.height as usize;
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let strength = sane(ctx.v(0), 0.0, 100.0, 45.0) / 100.0;
+        let threshold = sane(ctx.raw(1), 0.0, 255.0, 24.0);
+        if strength <= 0.0 {
+            return Ok(());
+        }
+
+        let src = ctx.frame.clone();
+        let lum: Vec<f32> = src
+            .data
+            .chunks_exact(4)
+            .map(|px| px[0] as f32 * 0.299 + px[1] as f32 * 0.587 + px[2] as f32 * 0.114)
+            .collect();
+        let at = |x: usize, y: usize| lum[y * w + x];
+        let data = &mut ctx.frame.data;
+
+        for y in 0..h {
+            let up = y.saturating_sub(1);
+            let down = (y + 1).min(h - 1);
+            for x in 0..w {
+                let left = x.saturating_sub(1);
+                let right = (x + 1).min(w - 1);
+                let gx = at(right, y) - at(left, y);
+                let gy = at(x, down) - at(x, up);
+                let mag = (gx * gx + gy * gy).sqrt();
+                if mag <= threshold {
+                    continue;
+                }
+                let glow = (mag - threshold).min(255.0) * strength;
+                let o = (y * w + x) * 4;
+                // Направление градиента задаёт оттенок: ближе к циану или магенте.
+                let warm = gx >= 0.0;
+                data[o] = (data[o] as f32 + if warm { glow } else { glow * 0.25 }).clamp(0.0, 255.0) as u8;
+                data[o + 1] = (data[o + 1] as f32 + glow * 0.35).clamp(0.0, 255.0) as u8;
+                data[o + 2] = (data[o + 2] as f32 + if warm { glow * 0.25 } else { glow }).clamp(0.0, 255.0) as u8;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn effects() -> Vec<Box<dyn Effect>> {
     vec![
         Box::new(RgbSplit),
@@ -503,5 +578,34 @@ pub fn effects() -> Vec<Box<dyn Effect>> {
         Box::new(Invert),
         Box::new(Posterize),
         Box::new(ColorBleed),
+        Box::new(EdgeGlow),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::frame::Frame;
+    use crate::core::seed::Rng;
+
+    #[test]
+    fn edge_glow_is_safe_on_tiny_and_uniform_frames() {
+        let eff = EdgeGlow;
+        let mut values = eff.defaults();
+        values.set(0, 100.0);
+        let mut rng = Rng::new(1);
+        for (w, h) in [(1u32, 1u32), (1, 7), (7, 1), (4, 4)] {
+            let mut frame = Frame::new(w, h);
+            let before = frame.clone();
+            let mut ctx = EffectCtx {
+                frame: &mut frame,
+                values: &values,
+                rng: &mut rng,
+                chaos: 1.0,
+                prev: &[],
+            };
+            eff.apply(&mut ctx).unwrap();
+            assert_eq!(frame.data, before.data, "однотонный кадр не должен меняться");
+        }
+    }
 }

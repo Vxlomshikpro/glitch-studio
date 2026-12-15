@@ -34,6 +34,12 @@ fn frame_from_rgba_checks_length() {
 }
 
 #[test]
+fn frame_into_data_returns_the_original_buffer() {
+    let frame = Frame::from_rgba(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    assert_eq!(frame.into_data(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[test]
 fn frame_set_out_of_bounds_is_noop() {
     let mut f = Frame::new(4, 4);
     for c in 0..4 {

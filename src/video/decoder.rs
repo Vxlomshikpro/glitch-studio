@@ -21,6 +21,9 @@ pub struct VideoDecoder {
     width: u32,
     height: u32,
     frame_bytes: usize,
+    /// Переиспользуемый буфер: на 4K один кадр — 33 МБ, выделять его заново
+    /// на каждом кадре экспорта дороже, чем само применение эффектов.
+    buf: Vec<u8>,
     frames_read: u64,
     finished: bool,
     stderr_path: PathBuf,
@@ -29,10 +32,22 @@ pub struct VideoDecoder {
 impl VideoDecoder {
     /// Запускает ffmpeg, декодирующий файл в rawvideo rgba на stdout.
     pub fn open(path: &Path, info: &MediaInfo) -> Result<Self> {
+        Self::open_with(path, info, None)
+    }
+
+    /// Декодирует сразу в нужный размер: масштаб делает ffmpeg до записи в пайп.
+    /// Для экспорта с уменьшением это убирает и лишние байты в пайпе, и
+    /// ресайз каждого кадра на стороне Rust.
+    pub fn open_scaled(path: &Path, info: &MediaInfo, width: u32, height: u32) -> Result<Self> {
+        Self::open_with(path, info, Some((width.max(1), height.max(1))))
+    }
+
+    fn open_with(path: &Path, info: &MediaInfo, scale: Option<(u32, u32)>) -> Result<Self> {
         if info.kind != MediaKind::Video {
             return Err(GlitchError::other("VideoDecoder: файл не является видео"));
         }
-        let frame_bytes = frame_bytes(info.width, info.height)
+        let (width, height) = scale.unwrap_or((info.width, info.height));
+        let frame_bytes = frame_bytes(width, height)
             .ok_or_else(|| GlitchError::other("VideoDecoder: некорректные размеры кадра"))?;
 
         let stderr_path = unique_temp_path("dec");
@@ -41,9 +56,13 @@ impl VideoDecoder {
             source,
         })?;
 
-        let mut child = Command::new(crate::video::bundled::tool_path("ffmpeg"))
-            .args(["-v", "error", "-noautorotate", "-i"])
-            .arg(path)
+        let mut cmd = Command::new(crate::video::bundled::tool_path("ffmpeg"));
+        cmd.args(["-v", "error", "-noautorotate", "-i"])
+            .arg(path);
+        if let Some((w, h)) = scale {
+            cmd.args(["-vf", &format!("scale={w}:{h}:flags=neighbor")]);
+        }
+        let mut child = cmd
             .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -59,9 +78,10 @@ impl VideoDecoder {
         Ok(Self {
             child,
             stdout: BufReader::new(stdout),
-            width: info.width,
-            height: info.height,
+            width,
+            height,
             frame_bytes,
+            buf: Vec::with_capacity(frame_bytes),
             frames_read: 0,
             finished: false,
             stderr_path,
@@ -74,7 +94,8 @@ impl VideoDecoder {
         if self.finished {
             return Ok(None);
         }
-        let mut buf = vec![0u8; self.frame_bytes];
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.resize(self.frame_bytes, 0);
         match self.stdout.read_exact(&mut buf) {
             Ok(()) => {
                 self.frames_read += 1;
@@ -86,14 +107,27 @@ impl VideoDecoder {
                     })
             }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                self.buf = buf;
                 self.finished = true;
                 self.check_exit()?;
                 Ok(None)
             }
-            Err(source) => Err(GlitchError::IoRead {
-                path: self.stderr_path.clone(),
-                source,
-            }),
+            Err(source) => {
+                self.buf = buf;
+                Err(GlitchError::IoRead {
+                    path: self.stderr_path.clone(),
+                    source,
+                })
+            }
+        }
+    }
+
+    /// Возвращает буфер кадра в декодер: следующий `read_frame` переиспользует
+    /// ту же аллокацию. Можно возвращать только буфер кадра, прочитанного из
+    /// этого декодера, и только когда кадр больше никому не нужен.
+    pub fn recycle(&mut self, buf: Vec<u8>) {
+        if buf.capacity() >= self.frame_bytes {
+            self.buf = buf;
         }
     }
 

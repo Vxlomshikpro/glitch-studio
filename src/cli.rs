@@ -49,6 +49,14 @@ pub struct Cli {
     #[arg(long, default_value_t = 92)]
     pub quality: u8,
 
+    /// Ширина экспорта видео; 0 = оставить исходную. Масштаб делает ffmpeg.
+    #[arg(long, default_value_t = 0)]
+    pub width: u32,
+
+    /// Высота экспорта видео; 0 = оставить исходную.
+    #[arg(long, default_value_t = 0)]
+    pub height: u32,
+
     /// Показать список доступных эффектов и выйти.
     #[arg(long)]
     pub list_effects: bool,
@@ -140,7 +148,15 @@ pub fn run(cli: &Cli) -> Result<()> {
     let pipeline = pipeline_from_cli(cli, &registry)?;
 
     if media::is_video_ext(&media::ext_of(input).unwrap_or_default()) {
-        return crate::video::process_file(input, &output, &pipeline, &registry, cli.quality);
+        return crate::video::process_file_with_size(
+            input,
+            &output,
+            &pipeline,
+            &registry,
+            cli.quality,
+            cli.width,
+            cli.height,
+        );
     }
 
     let frame = media::load(input)?;
